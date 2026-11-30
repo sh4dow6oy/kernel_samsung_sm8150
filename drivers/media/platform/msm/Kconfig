@@ -13,6 +13,16 @@ menuconfig SPECTRA_CAMERA
       Enabling this adds support for the camera driver stack including sensor,
       IFE and postprocessing drivers.
 
+menuconfig SPECTRA_CAMERA_RENOVATION
+    bool "Qualcomm Technologies, Inc. Spectra camera and video capture support"
+    depends on ARCH_QCOM && VIDEO_V4L2 && I2C
+    depends on !SPECTRA_CAMERA
+    ---help---
+      Say Y here to enable selecting the video adapters for
+      Qualcomm Technologies, Inc. Spectra camera and video capture.
+      Enabling this adds support for the camera driver stack including sensor,
+      IFE and postprocessing drivers.
+
 menuconfig MSM_AIS
     bool "Qualcomm Technologies, Inc. Automotive Imaging System"
      depends on ARCH_QCOM && VIDEO_V4L2 && I2C
@@ -65,3 +75,7 @@ source "drivers/media/platform/msm/npu_v2/Kconfig"
 #source "drivers/media/platform/msm/dvb/Kconfig"
 #source "drivers/media/platform/msm/broadcast/Kconfig"
 source "drivers/media/platform/msm/camera/Kconfig"
+
+if SPECTRA_CAMERA_RENOVATION
+source "drivers/media/platform/msm/camera-renovation/Kconfig"
+endif # SPECTRA_CAMERA_RENOVATION
