@@ -47,6 +47,12 @@
 #define CS34L40_CAL_AMBIENT_DEFAULT	23
 #define CS34L40_CAL_RDC_DEFAULT		8580
 
+/* Plausible stored values: Rdc ~5.5-7.5 ohm (raw * 5.85714 / 2^13), ambient in C */
+#define CIRRUS_CAL_RDC_MIN		7700
+#define CIRRUS_CAL_RDC_MAX		10500
+#define CIRRUS_CAL_AMBIENT_MIN		5
+#define CIRRUS_CAL_AMBIENT_MAX		50
+
 struct cirrus_cal_t {
 	struct class *cal_class;
 	struct device *dev;
@@ -55,9 +61,11 @@ struct cirrus_cal_t {
 	bool cal_running;
 	struct mutex lock;
 	struct delayed_work cal_complete_work;
-	unsigned int efs_cache_temp;
+	unsigned int efs_cache_temp[CIRRUS_MAX_AMPS];
 	int efs_cache_read[CIRRUS_MAX_AMPS];
 	unsigned int efs_cache_rdc[CIRRUS_MAX_AMPS];
+	bool efs_cache_valid[CIRRUS_MAX_AMPS];
+	bool efs_warned[CIRRUS_MAX_AMPS];
 	unsigned int v_validation[CIRRUS_MAX_AMPS];
 	unsigned int dsp_input1_cache[CIRRUS_MAX_AMPS];
 	unsigned int dsp_input2_cache[CIRRUS_MAX_AMPS];
@@ -667,44 +675,51 @@ static void cirrus_cal_start(struct cirrus_mfd_amp *amp)
 	kfree(cal_config_filename);
 }
 
-static int cirrus_cal_read_file(char *filename, int *value)
+static int cirrus_cal_read_file(const char *filename, u32 *value)
 {
 	struct file *cal_filp;
-	mm_segment_t old_fs = get_fs();
-	char str[12] = {0};
+	char str[16] = {0};
+	loff_t pos = 0;
+	ssize_t len;
+
+	cal_filp = filp_open(filename, O_RDONLY, 0);
+	if (IS_ERR(cal_filp))
+		return PTR_ERR(cal_filp);
+
+	len = kernel_read(cal_filp, str, sizeof(str) - 1, &pos);
+	filp_close(cal_filp, NULL);
+	if (len < 0)
+		return len;
+
+	/* The files hold decimal ASCII, NUL padded to 12 bytes or newline terminated */
+	return kstrtou32(strim(str), 10, value);
+}
+
+static int cirrus_cal_read_checked(const char *filename, u32 min, u32 max,
+				   u32 *value, const char *suffix, bool warn)
+{
+	u32 val;
 	int ret;
 
-	set_fs(get_ds());
-
-	cal_filp = filp_open(filename, O_RDONLY, 0660);
-	if (IS_ERR(cal_filp)) {
-		ret = PTR_ERR(cal_filp);
-		dev_err(cirrus_cal->dev, "Failed to open calibration file %s: %d\n",
-			filename, ret);
-		goto err_open;
+	ret = cirrus_cal_read_file(filename, &val);
+	if (ret) {
+		if (warn)
+			dev_warn(cirrus_cal->dev,
+				 "cs35l41%s: cannot read %s: %d\n",
+				 suffix, filename, ret);
+		return ret;
 	}
 
-	ret = vfs_read(cal_filp, (char __user *)str, sizeof(str),
-						&cal_filp->f_pos);
-	if (ret != sizeof(str)) {
-		dev_err(cirrus_cal->dev, "Failed to read calibration file %s\n",
-			filename);
-		ret = -EIO;
-		goto err_read;
+	if (val < min || val > max) {
+		if (warn)
+			dev_warn(cirrus_cal->dev,
+				 "cs35l41%s: implausible value %u in %s (expected %u..%u)\n",
+				 suffix, val, filename, min, max);
+		return -ERANGE;
 	}
 
-	ret = 0;
-
-	if (kstrtoint(str, 0, value)) {
-		dev_err(cirrus_cal->dev, "Failed to parse calibration.\n");
-		ret = -EINVAL;
-	}
-
-err_read:
-	filp_close(cal_filp, current->files);
-err_open:
-	set_fs(old_fs);
-	return ret;
+	*value = val;
+	return 0;
 }
 
 int cirrus_cal_apply(const char *mfd_suffix)
@@ -713,8 +728,10 @@ int cirrus_cal_apply(const char *mfd_suffix)
 	int ret1 = 0;
 	int ret2 = 0;
 	struct cirrus_mfd_amp *amp = cirrus_cal_get_amp_from_suffix(mfd_suffix);
-	struct regmap *regmap = amp->regmap;
+	struct regmap *regmap;
 	char *efs_name;
+	int idx;
+	bool warn;
 
 	if (!cirrus_cal)
 		return 0;
@@ -722,30 +739,52 @@ int cirrus_cal_apply(const char *mfd_suffix)
 	if (!amp)
 		return 0;
 
-	efs_name = kzalloc(PAGE_SIZE, GFP_KERNEL);
-	snprintf(efs_name,
-		PAGE_SIZE, "%s%s",
-		CIRRUS_CAL_RDC_SAVE_LOCATION,
-		mfd_suffix);
+	regmap = amp->regmap;
+	idx = amp->index;
 
-	if (cirrus_cal->efs_cache_read[amp->index] == 1) {
-		rdc = cirrus_cal->efs_cache_rdc[amp->index];
-		temp = cirrus_cal->efs_cache_temp;
+	efs_name = kasprintf(GFP_KERNEL, "%s%s",
+			     CIRRUS_CAL_RDC_SAVE_LOCATION, mfd_suffix);
+	if (!efs_name)
+		return -ENOMEM;
+
+	if (cirrus_cal->efs_cache_read[idx] == 1) {
+		rdc = cirrus_cal->efs_cache_rdc[idx];
+		temp = cirrus_cal->efs_cache_temp[idx];
 	} else {
-		ret1 = cirrus_cal_read_file(efs_name, &rdc);
-		ret2 = cirrus_cal_read_file(CIRRUS_CAL_TEMP_SAVE_LOCATION,
-						&temp);
+		warn = !cirrus_cal->efs_warned[idx];
+		ret1 = cirrus_cal_read_checked(efs_name, CIRRUS_CAL_RDC_MIN,
+					       CIRRUS_CAL_RDC_MAX, &rdc,
+					       mfd_suffix, warn);
+		ret2 = cirrus_cal_read_checked(CIRRUS_CAL_TEMP_SAVE_LOCATION,
+					       CIRRUS_CAL_AMBIENT_MIN,
+					       CIRRUS_CAL_AMBIENT_MAX, &temp,
+					       mfd_suffix, warn);
 
-		if (ret1 < 0 || ret2 < 0) {
-			dev_err(cirrus_cal->dev,
-				"No saved calibration, writing defaults\n");
+		if (!ret1 && !ret2) {
+			cirrus_cal->efs_cache_rdc[idx] = rdc;
+			cirrus_cal->efs_cache_temp[idx] = temp;
+			cirrus_cal->efs_cache_valid[idx] = true;
+			cirrus_cal->efs_cache_read[idx] = 1;
+		} else if (cirrus_cal->efs_cache_valid[idx]) {
+			/* Keep the last good values; read again next time */
+			rdc = cirrus_cal->efs_cache_rdc[idx];
+			temp = cirrus_cal->efs_cache_temp[idx];
+			if (warn)
+				dev_warn(cirrus_cal->dev,
+					 "cs35l41%s: keeping previous calibration\n",
+					 mfd_suffix);
+		} else {
+			/* Not cached: read again at the next DSP power-up */
 			rdc = CS34L40_CAL_RDC_DEFAULT;
 			temp = CS34L40_CAL_AMBIENT_DEFAULT;
+			if (warn)
+				dev_warn(cirrus_cal->dev,
+					 "cs35l41%s: no valid saved calibration, writing defaults\n",
+					 mfd_suffix);
 		}
 
-		cirrus_cal->efs_cache_rdc[amp->index] = rdc;
-		cirrus_cal->efs_cache_temp = temp;
-		cirrus_cal->efs_cache_read[amp->index] = 1;
+		if (ret1 || ret2)
+			cirrus_cal->efs_warned[idx] = true;
 	}
 
 	status = 1;

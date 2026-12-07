@@ -1266,6 +1266,7 @@ static int do_cpu_nanosleep(const clockid_t which_clock, int flags,
 		spin_lock_irq(&timer.it_lock);
 		error = posix_cpu_timer_set(&timer, flags, &it, NULL);
 		if (error) {
+			posix_cpu_timer_del(&timer);
 			spin_unlock_irq(&timer.it_lock);
 			return error;
 		}
@@ -1295,9 +1296,9 @@ static int do_cpu_nanosleep(const clockid_t which_clock, int flags,
 		 */
 		expires = timer.it.cpu.expires;
 		error = posix_cpu_timer_set(&timer, 0, &zero_it, &it);
-		if (!error) {
+		if (error != TIMER_RETRY) {
 			/*
-			 * Timer is now unarmed, deletion can not fail.
+			 * Unarmed or target gone (-ESRCH), deletion can not fail.
 			 */
 			posix_cpu_timer_del(&timer);
 		}

@@ -1625,6 +1625,9 @@ struct samsung_display_driver_data {
 	bool support_optical_fingerprint;
 	bool finger_mask_updated;
 	int finger_mask;
+	/* UDFPS dim layer: <backlight level, alpha> pairs, from samsung,fod-dim-alpha-lut */
+	u32 *fod_dim_lut;
+	int fod_dim_lut_cnt;
 	int panel_hbm_entry_delay; //hbm entry delay/ unit = vsync
 	int panel_hbm_entry_after_te; /* delay after TE noticed */
 	int panel_hbm_exit_delay; /* hbm exit delay frame */

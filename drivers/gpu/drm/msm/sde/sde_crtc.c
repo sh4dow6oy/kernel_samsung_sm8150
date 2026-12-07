@@ -43,6 +43,41 @@
 #include "sde_core_perf.h"
 #include "sde_trace.h"
 
+#if defined(CONFIG_DISPLAY_SAMSUNG) || defined(CONFIG_DISPLAY_SAMSUNG_LEGO)
+#include "ss_dsi_panel_common.h"
+
+/*
+ * UDFPS: while the pressed layer is shown the panel runs at the finger mask
+ * brightness (HBM). A dim layer below the pressed layer keeps the rest of the
+ * screen at the set brightness, in the same frame as the HBM switch. Its
+ * alpha comes from the panel's samsung,fod-dim-alpha-lut <level, alpha>
+ * table, interpolated linearly between the entries.
+ */
+static u32 _sde_crtc_fod_dim_alpha(struct samsung_display_driver_data *vdd,
+		u32 level)
+{
+	const u32 *lut = vdd->fod_dim_lut;
+	int i, n = vdd->fod_dim_lut_cnt;
+	int l0, l1, a0, a1;
+
+	if (level <= lut[0])
+		return lut[1];
+
+	for (i = 1; i < n; i++) {
+		if (level > lut[2 * i])
+			continue;
+		l0 = lut[2 * i - 2];
+		l1 = lut[2 * i];
+		a0 = lut[2 * i - 1];
+		a1 = lut[2 * i + 1];
+		return a0 + (a1 - a0) * ((int)level - l0) / (l1 - l0);
+	}
+
+	return 0;
+}
+
+#endif
+
 #define SDE_PSTATES_MAX (SDE_STAGE_MAX * 4)
 #define SDE_MULTIRECT_PLANE_MAX (SDE_STAGE_MAX * 2)
 
@@ -2140,6 +2175,11 @@ static void _sde_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 		for (i = 0; i < cstate->num_dim_layers; i++)
 			_sde_crtc_setup_dim_layer_cfg(crtc, sde_crtc,
 					mixer, &cstate->dim_layer[i]);
+#if defined(CONFIG_DISPLAY_SAMSUNG) || defined(CONFIG_DISPLAY_SAMSUNG_LEGO)
+		if (cstate->fod_dim)
+			_sde_crtc_setup_dim_layer_cfg(crtc, sde_crtc,
+					mixer, &cstate->fod_dim_layer);
+#endif
 	}
 
 	_sde_crtc_program_lm_output_roi(crtc);
@@ -5279,6 +5319,66 @@ static int _sde_crtc_check_secure_state(struct drm_crtc *crtc,
 	return 0;
 }
 
+#if defined(CONFIG_DISPLAY_SAMSUNG) || defined(CONFIG_DISPLAY_SAMSUNG_LEGO)
+/* Called with the planes sorted and their stages normalised. */
+static void _sde_crtc_fod_dim_check(struct sde_crtc_state *cstate,
+		struct plane_state *pstates, int cnt,
+		struct drm_display_mode *mode, struct sde_kms *kms)
+{
+	struct samsung_display_driver_data *vdd;
+	struct backlight_device *bd;
+	int i, fod = -1, z, inc_stage;
+	u32 alpha;
+
+	cstate->fod_dim = false;
+
+	vdd = ss_get_vdd(PRIMARY_DISPLAY_NDX);
+	if (IS_ERR_OR_NULL(vdd) || !vdd->support_optical_fingerprint ||
+	    !vdd->fod_dim_lut || !cnt)
+		return;
+
+	for (i = 0; i < cnt; i++) {
+		if (sde_plane_is_fod_layer(pstates[i].drm_pstate)) {
+			fod = i;
+			break;
+		}
+	}
+	if (fod < 0)
+		return;
+
+	bd = GET_SDE_BACKLIGHT_DEVICE(vdd);
+	if (!bd)
+		return;
+
+	alpha = _sde_crtc_fod_dim_alpha(vdd, bd->props.brightness);
+	if (!alpha)
+		return;
+
+	inc_stage = kms->catalog->has_base_layer ? 0 : SDE_STAGE_0;
+	z = pstates[fod].stage;
+
+	/* the layers from the pressed one up move one stage up */
+	if (pstates[cnt - 1].stage + 1 >= SDE_STAGE_MAX - SDE_STAGE_0 ||
+	    pstates[cnt - 1].stage + 1 + inc_stage >=
+			kms->catalog->mixer[0].sblk->maxblendstages)
+		return;
+	if (z + inc_stage == SDE_STAGE_BASE)
+		return;
+
+	for (i = 0; i < cnt; i++)
+		if (pstates[i].stage >= z)
+			pstates[i].stage++;
+
+	memset(&cstate->fod_dim_layer, 0, sizeof(cstate->fod_dim_layer));
+	cstate->fod_dim_layer.flags = SDE_DRM_DIM_LAYER_INCLUSIVE;
+	cstate->fod_dim_layer.stage = z + inc_stage;
+	cstate->fod_dim_layer.rect.w = mode->hdisplay;
+	cstate->fod_dim_layer.rect.h = mode->vdisplay;
+	cstate->fod_dim_layer.color_fill.color_3 = alpha;
+	cstate->fod_dim = true;
+}
+#endif
+
 static int sde_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_crtc_state *state)
 {
@@ -5493,6 +5593,10 @@ static int sde_crtc_atomic_check(struct drm_crtc *crtc,
 			pstates[i].stage = z_pos;
 		}
 	}
+
+#if defined(CONFIG_DISPLAY_SAMSUNG) || defined(CONFIG_DISPLAY_SAMSUNG_LEGO)
+	_sde_crtc_fod_dim_check(cstate, pstates, cnt, mode, kms);
+#endif
 
 	z_pos = -1;
 	for (i = 0; i < cnt; i++) {

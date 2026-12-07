@@ -4293,6 +4293,55 @@ static void ss_panel_parse_regulator(struct samsung_display_driver_data *vdd, st
 	return;
 }
 
+/*
+ * samsung,fod-dim-alpha-lut = <level alpha level alpha ...>;
+ * Alpha of the dim layer staged below the UDFPS pressed layer, by backlight
+ * level (strictly ascending), interpolated linearly in between. Without the
+ * property no dim layer is staged.
+ */
+static void ss_panel_parse_dt_fod_dim_lut(struct device_node *np,
+		struct samsung_display_driver_data *vdd)
+{
+	const char *name = "samsung,fod-dim-alpha-lut";
+	u32 *lut;
+	int len, i;
+
+	vdd->fod_dim_lut = NULL;
+	vdd->fod_dim_lut_cnt = 0;
+
+	len = of_property_count_u32_elems(np, name);
+	if (len == -EINVAL)
+		return;
+	if (len < 4 || len % 2) {
+		LCD_ERR("%s: invalid length %d, ignored\n", name, len);
+		return;
+	}
+
+	lut = kcalloc(len, sizeof(*lut), GFP_KERNEL);
+	if (!lut)
+		return;
+
+	if (of_property_read_u32_array(np, name, lut, len)) {
+		LCD_ERR("%s: read failed, ignored\n", name);
+		goto err;
+	}
+
+	for (i = 0; i < len; i += 2) {
+		if (lut[i + 1] > 255 || (i && lut[i] <= lut[i - 2])) {
+			LCD_ERR("%s: invalid entry <%u %u>, ignored\n",
+				name, lut[i], lut[i + 1]);
+			goto err;
+		}
+	}
+
+	vdd->fod_dim_lut = lut;
+	vdd->fod_dim_lut_cnt = len / 2;
+	LCD_INFO("%s: %d entries\n", name, vdd->fod_dim_lut_cnt);
+	return;
+err:
+	kfree(lut);
+}
+
 static void ss_panel_parse_dt(struct samsung_display_driver_data *vdd)
 {
 	int rc, i;
@@ -4687,6 +4736,7 @@ static void ss_panel_parse_dt(struct samsung_display_driver_data *vdd)
 	vdd->support_optical_fingerprint = of_property_read_bool(np, "samsung,support-optical-fingerprint");
 	LCD_ERR("support_optical_fingerprint %s\n",
 		vdd->support_optical_fingerprint ? "enabled" : "disabled");
+	ss_panel_parse_dt_fod_dim_lut(np, vdd);
 
 	/* Power Control for LPM */
 	vdd->panel_lpm.lpm_pwr.support_lpm_pwr_ctrl = of_property_read_bool(np, "samsung,lpm-power-control");

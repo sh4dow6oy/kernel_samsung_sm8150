@@ -166,6 +166,16 @@
 		samsung,support_mdnie_lite;
 		samsung,elvss_interpolation_temperature = <(-20)>;
 		samsung,support-optical-fingerprint;
+		/*
+		 * UDFPS dim layer below the pressed layer: <backlight level, alpha>,
+		 * alpha = 255 * (1 - (nits(level) / nits(mask)) ^ (1 / 2.2)) for the
+		 * gts6l panel at mask level 355 (500 nits, as on stock).
+		 */
+		samsung,fod-dim-alpha-lut = <2 227 3 224 4 221 6 216 8 212
+			10 208 15 200 20 191 30 181 40 169
+			50 158 70 139 90 123 110 111 130 100
+			160 84 190 70 220 55 255 35 290 22
+			319 12 340 5 355 0>;
 
 		/*samsung ESD pin*/
 		//samsung,esd-irq-gpio1 = <&tlmm 5 0>;

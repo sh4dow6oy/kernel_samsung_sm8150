@@ -964,5 +964,23 @@ int adreno_iommu_set_pt_ctx(struct adreno_ringbuffer *rb,
 	else
 		result = _set_ctxt_gpu(rb, drawctxt);
 
+	/*
+	 * In case ctxt switch fails, revert the pagetable back to the
+	 * original. Not reverting the pagetable will lead to incorrect
+	 * hardware state in the ringbuffer.
+	 */
+	if (result && (new_pt != cur_pt)) {
+		int ret;
+
+		/* Keep the context switch error; the switch did not happen */
+		if (cpu_path)
+			ret = _set_pagetable_cpu(rb, cur_pt);
+		else
+			ret = _set_pagetable_gpu(rb, cur_pt);
+		if (ret)
+			KGSL_DRV_ERR(device,
+				"pagetable revert failed: %d\n", ret);
+	}
+
 	return result;
 }
