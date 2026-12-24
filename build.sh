@@ -24,7 +24,7 @@ export KCFLAGS="-Wno-strict-prototypes -Wno-implicit-int -Wno-return-type -Wno-i
 export USE_SEC_WRAPPER=0
 
 OUT_DIR="$(pwd)/out"
-DEFCONFIG_NAME="sm8150_sec_r5q_eur_open_defconfig"
+DEFCONFIG_NAME="r5q_eur_open_defconfig"
 
 # Parametrii globali de compilare
 BUILD_VAR="-j$(nproc) O=${OUT_DIR} ARCH=arm64 CC=${CC} REAL_CC=${REAL_CC} CROSS_COMPILE=${CROSS_COMPILE} CLANG_TRIPLE=${CLANG_TRIPLE} DTC=dtc LD=ld.lld HOSTLD=ld.lld LLVM=1 LLVM_IAS=1"
