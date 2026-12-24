@@ -1974,6 +1974,8 @@ static u8 fts_event_handler_type_b(struct fts_ts_info *info)
 						info->scrub_id = SPONGE_EVENT_TYPE_FOD;
 						input_info(true, &info->client->dev, "%s: FOD %sPRESS\n",
 								__func__, p_gesture_status->gesture_id ? "" : "LONG");
+						/* wake pollers of scrub_pos (UDFPS long press sensor) */
+						sysfs_notify(&info->sec.fac_dev->kobj, NULL, "scrub_pos");
 					} else if (p_gesture_status->gesture_id == FTS_SPONGE_EVENT_GESTURE_ID_FOD_RELEASE) {
 						info->scrub_id = SPONGE_EVENT_TYPE_FOD_RELEASE;
 						input_info(true, &info->client->dev, "%s: FOD RELEASE\n", __func__);

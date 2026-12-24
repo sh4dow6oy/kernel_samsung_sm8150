@@ -83,7 +83,8 @@ static int cam_lrme_mgr_util_get_device(struct cam_lrme_hw_mgr *hw_mgr,
 	return 0;
 }
 
-static int cam_lrme_mgr_util_packet_validate(struct cam_packet *packet)
+static int cam_lrme_mgr_util_packet_validate(struct cam_packet *packet,
+	size_t remain_len)
 {
 	struct cam_cmd_buf_desc *cmd_desc = NULL;
 	int i, rc;
@@ -105,7 +106,7 @@ static int cam_lrme_mgr_util_packet_validate(struct cam_packet *packet)
 		packet->patch_offset, packet->num_patches,
 		packet->kmd_cmd_buf_offset, packet->kmd_cmd_buf_index);
 
-	if (cam_packet_util_validate_packet(packet)) {
+	if (cam_packet_util_validate_packet(packet, remain_len)) {
 		CAM_ERR(CAM_LRME, "invalid packet:%d %d %d %d %d",
 			packet->kmd_cmd_buf_index,
 			packet->num_cmd_buf, packet->cmd_buf_offset,
@@ -254,6 +255,8 @@ static int cam_lrme_mgr_util_prepare_hw_update_entries(
 	uint32_t kmd_buf_used_bytes = 0;
 	struct cam_hw_update_entry *hw_entry;
 	struct cam_cmd_buf_desc *cmd_desc = NULL;
+	uintptr_t vaddr_ptr = 0;
+	size_t len = 0;
 
 	hw_device = config_args->hw_device;
 	if (!hw_device) {
@@ -323,7 +326,19 @@ static int cam_lrme_mgr_util_prepare_hw_update_entries(
 			CAM_ERR(CAM_LRME, "Exceed max num of entry");
 			return -EINVAL;
 		}
+		rc = cam_mem_get_cpu_buf(cmd_desc[i].mem_handle,
+			 &vaddr_ptr, &len);
 
+		if (rc || (!vaddr_ptr) || (!len) ||
+			(cmd_desc[i].offset >= len) ||
+			(cmd_desc[i].length > len - cmd_desc[i].offset)) {
+			CAM_ERR(CAM_LRME,
+				"hdl=%x vaddr=%pK offset=%d cmdBufflen=%zu cmdlen=%d index=%d num_cmd_buf=%d",
+				cmd_desc[i].mem_handle, (void *)vaddr_ptr,
+				cmd_desc[i].offset, len, cmd_desc[i].length, i,
+				prepare->packet->num_cmd_buf);
+			return -EINVAL;
+		}
 		hw_entry[num_entry].handle = cmd_desc[i].mem_handle;
 		hw_entry[num_entry].len = cmd_desc[i].length;
 		hw_entry[num_entry].offset = cmd_desc[i].offset;
@@ -847,7 +862,8 @@ static int cam_lrme_mgr_hw_prepare_update(void *hw_mgr_priv,
 		goto error;
 	}
 
-	rc = cam_lrme_mgr_util_packet_validate(args->packet);
+	rc = cam_lrme_mgr_util_packet_validate(args->packet,
+		args->remain_len);
 	if (rc) {
 		CAM_ERR(CAM_LRME, "Error in packet validation %d", rc);
 		goto error;

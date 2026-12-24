@@ -3397,6 +3397,60 @@ static int cam_icp_mgr_prepare_frame_process_cmd(
 	return 0;
 }
 
+static bool cam_icp_mgr_is_valid_inconfig(struct cam_packet *packet)
+{
+	int i, num_in_map_entries = 0;
+	bool in_config_valid = false;
+	struct cam_buf_io_cfg *io_cfg_ptr = NULL;
+
+	io_cfg_ptr = (struct cam_buf_io_cfg *) ((uint32_t *) &packet->payload +
+					packet->io_configs_offset/4);
+
+	for (i = 0 ; i < packet->num_io_configs; i++)
+		if (io_cfg_ptr[i].direction == CAM_BUF_INPUT)
+			num_in_map_entries++;
+
+	if (num_in_map_entries <= CAM_MAX_IN_RES) {
+		in_config_valid = true;
+	} else {
+		CAM_ERR(CAM_ICP, "In config entries(%u) more than allowed(%u)",
+				num_in_map_entries, CAM_MAX_IN_RES);
+	}
+
+	CAM_DBG(CAM_ICP, "number of in_config info: %u %u %u %u",
+			packet->num_io_configs, IPE_IO_IMAGES_MAX,
+			num_in_map_entries, CAM_MAX_IN_RES);
+
+	return in_config_valid;
+}
+
+static bool cam_icp_mgr_is_valid_outconfig(struct cam_packet *packet)
+{
+	int i, num_out_map_entries = 0;
+	bool out_config_valid = false;
+	struct cam_buf_io_cfg *io_cfg_ptr = NULL;
+
+	io_cfg_ptr = (struct cam_buf_io_cfg *) ((uint32_t *) &packet->payload +
+					packet->io_configs_offset/4);
+
+	for (i = 0 ; i < packet->num_io_configs; i++)
+		if (io_cfg_ptr[i].direction == CAM_BUF_OUTPUT)
+			num_out_map_entries++;
+
+	if (num_out_map_entries <= CAM_MAX_OUT_RES) {
+		out_config_valid = true;
+	} else {
+		CAM_ERR(CAM_ICP, "Out config entries(%u) more than allowed(%u)",
+				num_out_map_entries, CAM_MAX_OUT_RES);
+	}
+
+	CAM_DBG(CAM_ICP, "number of out_config info: %u %u %u %u",
+			packet->num_io_configs, IPE_IO_IMAGES_MAX,
+			num_out_map_entries, CAM_MAX_OUT_RES);
+
+	return out_config_valid;
+}
+
 static int cam_icp_mgr_pkt_validation(struct cam_packet *packet)
 {
 	if (((packet->header.op_code & 0xff) !=
@@ -3420,6 +3474,11 @@ static int cam_icp_mgr_pkt_validation(struct cam_packet *packet)
 		return -EINVAL;
 	}
 
+	if (!cam_icp_mgr_is_valid_inconfig(packet) ||
+		!cam_icp_mgr_is_valid_outconfig(packet)) {
+		return -EINVAL;
+	}
+
 	CAM_DBG(CAM_ICP, "number of cmd/patch info: %u %u %u %u",
 			packet->num_cmd_buf,
 			packet->num_io_configs, IPE_IO_IMAGES_MAX,
@@ -3435,6 +3494,8 @@ static int cam_icp_mgr_process_cmd_desc(struct cam_icp_hw_mgr *hw_mgr,
 	int i, j, k;
 	uint64_t addr;
 	size_t len;
+	size_t cpu_len = 0;
+	uint32_t frames_in_batch;
 	struct cam_cmd_buf_desc *cmd_desc = NULL;
 	uintptr_t cpu_addr = 0;
 	struct ipe_frame_process_data *frame_process_data = NULL;
@@ -3456,6 +3517,18 @@ static int cam_icp_mgr_process_cmd_desc(struct cam_icp_hw_mgr *hw_mgr,
 				return rc;
 			}
 			*fw_cmd_buf_iova_addr = addr;
+
+			if (cmd_desc[i].offset >= len ||
+				((len - cmd_desc[i].offset) <
+				cmd_desc[i].size)){
+				CAM_ERR(CAM_ICP,
+					"Invalid offset/length, i %d offset 0x%x len 0x%zx size 0x%x",
+					i, cmd_desc[i].offset,
+					len, cmd_desc[i].size);
+				*fw_cmd_buf_iova_addr = 0;
+				return -EINVAL;
+			}
+
 			*fw_cmd_buf_iova_addr =
 				(*fw_cmd_buf_iova_addr + cmd_desc[i].offset);
 			rc = cam_mem_get_cpu_buf(cmd_desc[i].mem_handle,
@@ -3466,6 +3539,15 @@ static int cam_icp_mgr_process_cmd_desc(struct cam_icp_hw_mgr *hw_mgr,
 				*fw_cmd_buf_iova_addr = 0;
 				return rc;
 			}
+			if ((len <= cmd_desc[i].offset) ||
+				(cmd_desc[i].size < cmd_desc[i].length) ||
+				((len - cmd_desc[i].offset) <
+				cmd_desc[i].length)) {
+				CAM_ERR(CAM_ICP, "Invalid offset or length");
+				*fw_cmd_buf_iova_addr = 0;
+				return -EINVAL;
+			}
+			cpu_len = len - cmd_desc[i].offset;
 			cpu_addr = cpu_addr + cmd_desc[i].offset;
 		}
 	}
@@ -3478,7 +3560,22 @@ static int cam_icp_mgr_process_cmd_desc(struct cam_icp_hw_mgr *hw_mgr,
 	if (ctx_data->icp_dev_acquire_info->dev_type !=
 		CAM_ICP_RES_TYPE_BPS) {
 		CAM_DBG(CAM_ICP, "cpu addr = %zx", cpu_addr);
+		if (cpu_len < offsetof(struct ipe_frame_process_data,
+			framesets)) {
+			CAM_ERR(CAM_ICP, "IPE cmd buf too small: %zu", cpu_len);
+			return -EINVAL;
+		}
 		frame_process_data = (struct ipe_frame_process_data *)cpu_addr;
+		/* shared with user space: read the count once */
+		frames_in_batch = READ_ONCE(frame_process_data->frames_in_batch);
+		if ((frames_in_batch > MAX_HFR_GROUP) ||
+			((cpu_len - offsetof(struct ipe_frame_process_data,
+			framesets)) / sizeof(struct frame_set) <
+			frames_in_batch)) {
+			CAM_ERR(CAM_ICP, "Invalid frames_in_batch %u len %zu",
+				frames_in_batch, cpu_len);
+			return -EINVAL;
+		}
 		CAM_DBG(CAM_ICP, "%u %u %u", frame_process_data->max_num_cores,
 			frame_process_data->target_time,
 			frame_process_data->frames_in_batch);
@@ -3488,7 +3585,7 @@ static int cam_icp_mgr_process_cmd_desc(struct cam_icp_hw_mgr *hw_mgr,
 		frame_process_data->ubwc_stats_buffer_addr = 0;
 		frame_process_data->cdm_buffer_addr = 0;
 		frame_process_data->cdm_prog_base = 0;
-		for (i = 0; i < frame_process_data->frames_in_batch; i++) {
+		for (i = 0; i < frames_in_batch; i++) {
 			ipe_set = &frame_process_data->framesets[i];
 			for (j = 0; j < IPE_IO_IMAGES_MAX; j++) {
 				for (k = 0; k < MAX_NUM_OF_IMAGE_PLANES; k++) {
@@ -3499,6 +3596,10 @@ static int cam_icp_mgr_process_cmd_desc(struct cam_icp_hw_mgr *hw_mgr,
 		}
 	} else {
 		CAM_DBG(CAM_ICP, "cpu addr = %zx", cpu_addr);
+		if (cpu_len < sizeof(struct bps_frame_process_data)) {
+			CAM_ERR(CAM_ICP, "BPS cmd buf too small: %zu", cpu_len);
+			return -EINVAL;
+		}
 		bps_frame_process_data =
 			(struct bps_frame_process_data *)cpu_addr;
 		CAM_DBG(CAM_ICP, "%u %u",
@@ -3807,6 +3908,10 @@ static int cam_icp_process_generic_cmd_buffer(
 	for (i = 0; i < packet->num_cmd_buf; i++) {
 		if (!cmd_desc[i].length)
 			continue;
+
+		rc = cam_packet_util_validate_cmd_desc(&cmd_desc[i]);
+		if (rc)
+			return rc;
 
 		if (cmd_desc[i].meta_data != CAM_ICP_CMD_META_GENERIC_BLOB)
 			continue;
@@ -4119,6 +4224,11 @@ static int cam_icp_mgr_prepare_hw_update(void *hw_mgr_priv,
 	}
 
 	packet = prepare_args->packet;
+
+	if (cam_packet_util_validate_packet(packet, prepare_args->remain_len)) {
+		mutex_unlock(&ctx_data->ctx_mutex);
+		return -EINVAL;
+	}
 
 	rc = cam_icp_mgr_pkt_validation(packet);
 	if (rc) {
@@ -4610,8 +4720,9 @@ static int cam_icp_get_acquire_info(struct cam_icp_hw_mgr *hw_mgr,
 		return -EINVAL;
 	}
 
-	if (icp_dev_acquire_info.num_out_res > ICP_MAX_OUTPUT_SUPPORTED) {
-		CAM_ERR(CAM_ICP, "num of out resources exceeding : %u",
+	if ((icp_dev_acquire_info.num_out_res > ICP_MAX_OUTPUT_SUPPORTED) ||
+		(icp_dev_acquire_info.num_out_res <= 0)) {
+		CAM_ERR(CAM_ICP, "Invalid num of out resources: %u",
 			icp_dev_acquire_info.num_out_res);
 		return -EINVAL;
 	}
@@ -4632,6 +4743,19 @@ static int cam_icp_get_acquire_info(struct cam_icp_hw_mgr *hw_mgr,
 	if (copy_from_user(ctx_data->icp_dev_acquire_info,
 		(void __user *)args->acquire_info, acquire_size)) {
 		CAM_ERR(CAM_ICP, "Failed in acquire: size = %d", acquire_size);
+		kfree(ctx_data->icp_dev_acquire_info);
+		ctx_data->icp_dev_acquire_info = NULL;
+		return -EFAULT;
+	}
+
+	/* To make sure num_out_res is same as allocated */
+	if ((ctx_data->icp_dev_acquire_info->num_out_res !=
+		icp_dev_acquire_info.num_out_res) ||
+		(ctx_data->icp_dev_acquire_info->dev_type !=
+		icp_dev_acquire_info.dev_type) ||
+		(ctx_data->icp_dev_acquire_info->secure_mode !=
+		icp_dev_acquire_info.secure_mode)) {
+		CAM_ERR(CAM_ICP, "acquire info got changed");
 		kfree(ctx_data->icp_dev_acquire_info);
 		ctx_data->icp_dev_acquire_info = NULL;
 		return -EFAULT;

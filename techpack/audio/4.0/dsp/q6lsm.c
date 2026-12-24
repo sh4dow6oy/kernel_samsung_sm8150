@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2013-2019, Linux Foundation. All rights reserved.
+ * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #include <linux/fs.h>
 #include <linux/mutex.h>
@@ -444,6 +445,12 @@ static int q6lsm_apr_send_pkt(struct lsm_client *client, void *handle,
 		}
 	} else {
 		ret = 0;
+	}
+	if (mmap_p) {
+		/* Drop the pointer before the next sender can take apr_lock */
+		spin_lock_irqsave(&mmap_lock, flags);
+		mmap_handle_p = NULL;
+		spin_unlock_irqrestore(&mmap_lock, flags);
 	}
 	if (wait)
 		mutex_unlock(&lsm_common.apr_lock);
@@ -1910,7 +1917,8 @@ static int q6lsm_mmapcallback(struct apr_client_data *data, void *priv)
 	case LSM_SESSION_CMDRSP_SHARED_MEM_MAP_REGIONS:
 		if (atomic_read(&client->cmd_state) == CMD_STATE_WAIT_RESP) {
 			spin_lock_irqsave(&mmap_lock, flags);
-			*mmap_handle_p = command;
+			if (mmap_handle_p)
+				*mmap_handle_p = command;
 			/* spin_unlock_irqrestore implies barrier */
 			spin_unlock_irqrestore(&mmap_lock, flags);
 			atomic_set(&client->cmd_state, CMD_STATE_CLEARED);
